@@ -1,0 +1,343 @@
+# Owner reversal (2026-12-08): the review job is back on
+# ubuntu-24.04 - GitHub-hosted runners are free and unlimited for
+# public repositories. The self-hosted migration is undone same-day;
+# self-hosted runners remain available as a fallback if needed.
+#
+# Muse Review caller (ADR-0021 rollout): this repository runs the one
+# reviewer implementation from swcstudiospace/ultrathink, imported from a
+# second checkout pinned at REVIEWER_REF - no reviewer fork, no reusable
+# workflow (ADR-0021 rejected both). REVIEWER_REF bumps are deliberate,
+# identical edits in every caller repo.
+#
+# Mechanics follow the W1 reference workflow in ultrathink (the CI driver
+# src/ship/muse-ci.ts: review, cap-10 fix loop, verdict check run, GitHub
+# auto-merge), which supersedes the pre-W1 blueprint step list in two named
+# ways: the driver's write grants (contents: write for fix pushes, checks:
+# write for the verdict, pull-requests: write for merge arming) sit at job
+# level under a read-only top level - the shape ultrathink's workflow
+# policy (W-R2/W-R4) requires - instead of the blueprint's single read-only
+# set, and the token gate is the reference's note-plus-fail-closed driver
+# (the driver adopts the PR author's enrolled token when no shared secret
+# exists, and exits 2 before any review when neither exists, REQ-MR-04).
+name: Muse Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Pull request number to review (fix loop included)"
+        required: true
+        type: number
+      head_ref:
+        description: "PR head branch (resolved from the PR when empty)"
+        required: false
+        type: string
+      head_sha:
+        description: "PR head SHA (resolved from the PR when empty)"
+        required: false
+        type: string
+      head_author:
+        description: "PR author login (resolved from the PR when empty)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  checks: read
+  pull-requests: read
+
+# A newer push to a pull request cancels its superseded run.
+concurrency:
+  group: muse-review-${{ github.event.pull_request.number || inputs.pr_number }}
+  cancel-in-progress: true
+
+jobs:
+  muse-review:
+    name: Ultrathink Muse Review
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    # The driver's write grants, job-scoped: push fix-loop commits, post the
+    # verdict check run, arm auto-merge. Everything else stays read/none.
+    permissions:
+      contents: write
+      checks: write
+      pull-requests: write
+    env:
+      # Pinned reviewer source: a 40-hex commit of swcstudiospace/ultrathink
+      # whose src/ship/muse-ci.ts grades this repository. Never a branch.
+      REVIEWER_REF: "bb56c78633a01644139acb6a8936b4e8aa3afff9"
+      # Three-bot hierarchy driver (ultrathink PRs #499+#500, merged 2026-12-10,
+      # live-proven on PR #500): Muse > Qwen > OpenRouter on any failure.
+    steps:
+      - name: Resolve pull request
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_PR: ${{ github.event.pull_request.number }}
+          INPUT_PR: ${{ inputs.pr_number }}
+          INPUT_REF: ${{ inputs.head_ref }}
+          INPUT_SHA: ${{ inputs.head_sha }}
+          INPUT_AUTHOR: ${{ inputs.head_author }}
+          EVENT_REF: ${{ github.event.pull_request.head.ref }}
+          EVENT_SHA: ${{ github.event.pull_request.head.sha }}
+          EVENT_AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          set -euo pipefail
+          pr="${EVENT_PR:-$INPUT_PR}"
+          ref="${EVENT_REF:-$INPUT_REF}"
+          sha="${EVENT_SHA:-$INPUT_SHA}"
+          author="${EVENT_AUTHOR:-$INPUT_AUTHOR}"
+          if [ -z "$ref" ] || [ -z "$sha" ] || [ -z "$author" ]; then
+            # No checkout exists yet at this step, so gh cannot infer the repo
+            # from a git remote: name it explicitly (the runner always sets
+            # GITHUB_REPOSITORY) or the call dies with "not a git repository"
+            # on workflow_dispatch runs that rely on this fallback.
+            if ! pr_tsv="$(gh pr view "$pr" --repo "$GITHUB_REPOSITORY" --json headRefName,headRefOid,author --jq '[.headRefName, .headRefOid, .author.login] | @tsv')"; then
+              echo "could not resolve PR #$pr with gh" >&2
+              exit 1
+            fi
+            read -r resolved_ref resolved_sha resolved_author <<< "$pr_tsv"
+            if [ -z "$ref" ]; then ref="$resolved_ref"; fi
+            if [ -z "$sha" ]; then sha="$resolved_sha"; fi
+            if [ -z "$author" ]; then author="$resolved_author"; fi
+          fi
+          if [ -z "$pr" ] || [ -z "$ref" ] || [ -z "$sha" ] || [ -z "$author" ]; then
+            echo "unresolved PR coordinates: number, ref, sha and author must all be non-empty" >&2
+            exit 1
+          fi
+          echo "number=$pr" >> "$GITHUB_OUTPUT"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "author=$author" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.pr.outputs.sha }}
+          fetch-depth: 0
+          # PR-controlled ref: never persist the workflow token into it. The
+          # driver pushes fix commits with its own muse-code-review[bot] App
+          # token, so fix pushes keep working.
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.4.0"
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.10"
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22.x"
+
+      # Fail closed: the reviewer runs headless with subscription OAuth auth only.
+      # The token is read from the step env (never echoed) and the job stops here when unset.
+      - name: Note review token source
+        env:
+          MUSE_OAUTH_TOKEN: ${{ secrets.MUSE_OAUTH_TOKEN }}
+        run: |
+          if [ -z "$MUSE_OAUTH_TOKEN" ]; then
+            echo "No shared MUSE_OAUTH_TOKEN secret: the driver will use the PR author's enrolled token (host store) and fail closed if none exists."
+          fi
+
+      # Muse ships as a raw binary from the lookaside manifest (no npm/Brew/pip
+      # build). Pin version AND artifact hash: the manifest entry must match
+      # MUSE_SHA256 before anything is downloaded (no trust-on-first-use).
+      # Bump both together, deliberately, like REVIEWER_REF.
+      - name: Install Muse binary
+        env:
+          MUSE_VERSION: "1.4.18-R8587.1"
+          MUSE_SHA256: "57732db89e25a58196c923b3790aa3e2a85b8d1ad5094492384792260e65b538"
+        run: |
+          set -euo pipefail
+          base="https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=${MUSE_VERSION}&file=manifest.json"
+          curl -fsSL "$base" -o manifest.json
+          python3 - <<'PY'
+          import json, os, sys, urllib.request
+          from pathlib import Path
+          manifest = json.loads(Path("manifest.json").read_text())
+          def candidates(node):
+              if isinstance(node, dict):
+                  yield node
+                  for value in node.values():
+                      yield from candidates(value)
+              elif isinstance(node, list):
+                  for value in node:
+                      yield from candidates(value)
+          pick = None
+          for node in candidates(manifest):
+              blob = json.dumps(node).lower()
+              if "linux" in blob and ("x86" in blob or "x64" in blob):
+                  url = next((node[k] for k in ("url", "download_url", "downloadUrl") if k in node and isinstance(node[k], str)), None)
+                  sha = next((node[k] for k in ("sha256", "sha_256", "hash", "checksum") if k in node and isinstance(node[k], str)), None)
+                  if url and sha:
+                      pick = (url, sha)
+                      break
+          if not pick:
+              print("::error::muse manifest has no linux x86 artifact with url+sha256", file=sys.stderr)
+              print(f"manifest keys: {list(manifest) if isinstance(manifest, dict) else type(manifest)}", file=sys.stderr)
+              sys.exit(1)
+          pinned = os.environ["MUSE_SHA256"]
+          if pick[1].lower() != pinned.lower():
+              print(f"::error::muse manifest sha256 {pick[1]} does not match pinned MUSE_SHA256", file=sys.stderr)
+              sys.exit(1)
+          print("muse manifest sha256 matches pin; downloading artifact", file=sys.stderr)
+          Path("muse-download").write_bytes(urllib.request.urlopen(pick[0]).read())
+          Path("muse-sha.txt").write_text(pick[1])
+          PY
+          sha256sum -c <<< "$(cat muse-sha.txt)  muse-download"
+          mkdir -p "$RUNNER_TEMP/bin"
+          install -m0755 muse-download "$RUNNER_TEMP/bin/muse"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/muse" --version
+
+      # The reviewer source: a second checkout of swcstudiospace/ultrathink at
+      # the pinned ref. The repo is public, so the default token reads it; if
+      # it ever goes private, provision a read-only contents token as a repo
+      # secret and pass it as this step's `token:` input (ADR-0021 gate).
+      - name: Checkout reviewer source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: swcstudiospace/ultrathink
+          ref: ${{ env.REVIEWER_REF }}
+          path: .muse-reviewer
+          persist-credentials: false
+
+      # The fix loop stages with `git add -A`: the reviewer checkout and the
+      # driver's verdict file must never be swept into a fix commit or counted
+      # as fixer changes, so both are excluded from this clone's git status.
+      - name: Exclude reviewer artifacts from the target tree
+        run: |
+          printf '.muse-reviewer/\nmuse-review.json\nmanifest.json\nmuse-download\nmuse-sha.txt\n' >> .git/info/exclude
+
+      - name: Install reviewer dependencies
+        working-directory: .muse-reviewer
+        run: bun install --frozen-lockfile
+
+      # Fallback review bots (three-bot hierarchy: Muse > Qwen > OpenRouter;
+      # docs/three-bot-review.md). This template inlines its installs, as the
+      # Muse binary step above does; the same logic ships as the composites
+      # actions/install-qwen-cli, actions/install-omp-cli and actions/qwen-auth
+      # for org workflows that check out ./.org-ci. Nothing these steps write
+      # lands in the workspace, so the exclude list above needs no additions.
+      - name: Install Qwen CLI
+        env:
+          QWEN_VERSION: "0.28.6"
+        run: |
+          set -euo pipefail
+          npm install -g "@qwen-code/qwen-code@${QWEN_VERSION}"
+          qwen --version
+
+      # Pinned binary install: the installer verifies the sha256 against
+      # the release signed manifest for v19.4.11 before installing.
+      - name: Install Omp CLI
+        run: |
+          set -euo pipefail
+          curl -fsSL https://omp.sh/install | sh -s -- --binary --ref v19.4.11
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:$PATH"
+          omp --version
+
+      # Subscription auth for the headless CLI is its credentials FILE: the
+      # muse CLI reads ~/.config/muse/auth.json and does not read
+      # MUSE_OAUTH_TOKEN (verified against the CLI itself on 2026-12-08). The
+      # owner enrolled the org secret MUSE_AUTH_JSON - the contents of a real
+      # `muse login` auth.json from the subscription host, proven portable
+      # (a scratch-HOME copy reports the subscription tier in `muse usage`
+      # and answers `muse exec`). Materialize it here at mode 0600,
+      # runner-ephemeral; the value comes only from the secrets context
+      # (masked), is never echoed, committed or uploaded. The preflight fails
+      # the job closed when the file does not authenticate. Without the
+      # secret the step is a no-op note and the driver still fails closed
+      # (REQ-MR-04). MUSE_OAUTH_TOKEN remains the driver's own token gate.
+      - name: Install Muse credentials
+        env:
+          MUSE_AUTH_JSON: ${{ secrets.MUSE_AUTH_JSON }}
+        run: |
+          if [ -n "$MUSE_AUTH_JSON" ]; then
+            mkdir -p "$HOME/.config/muse"
+            printf '%s' "$MUSE_AUTH_JSON" > "$HOME/.config/muse/auth.json"
+            chmod 600 "$HOME/.config/muse/auth.json"
+            if ! "$RUNNER_TEMP/bin/muse" usage >/dev/null 2>&1; then
+              echo "muse preflight failed: the enrolled credentials did not authenticate" >&2
+              exit 1
+            fi
+            echo "Muse credentials installed from the MUSE_AUTH_JSON secret; preflight ok."
+          else
+            echo "No MUSE_AUTH_JSON secret: the review child will fail closed unless the runner already holds a Muse login."
+          fi
+
+      # Soft-fail, unlike the Muse credentials step: an absent QWEN_AUTH_JSON
+      # secret is a no-op note so Muse-only runs keep working. The bundle is
+      # {settings, credentials} from the subscription host's ~/.qwen files,
+      # written at mode 0600, never echoed. No preflight: the short-lived
+      # subscription token refreshes via auth.qwen.ai and a probe here could
+      # race the host's rotation; qwen transport failures fall through to
+      # OpenRouter in the driver instead.
+      - name: Install Qwen credentials
+        env:
+          QWEN_AUTH_JSON: ${{ secrets.QWEN_AUTH_JSON }}
+        run: |
+          set -euo pipefail
+          if [ -z "$QWEN_AUTH_JSON" ]; then
+            echo "No QWEN_AUTH_JSON secret: the Qwen fallback bot is unavailable; Muse-only runs are unaffected."
+            exit 0
+          fi
+          python3 - <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          try:
+              bundle = json.loads(os.environ["QWEN_AUTH_JSON"])
+          except ValueError:
+              print("::error::QWEN_AUTH_JSON is not valid JSON.", file=sys.stderr)
+              sys.exit(1)
+          settings = bundle.get("settings") if isinstance(bundle, dict) else None
+          credentials = bundle.get("credentials") if isinstance(bundle, dict) else None
+          if not isinstance(settings, dict) or not isinstance(credentials, dict):
+              print("::error::QWEN_AUTH_JSON bundle must contain object-valued settings and credentials keys.", file=sys.stderr)
+              sys.exit(1)
+          qwen_dir = Path.home() / ".qwen"
+          qwen_dir.mkdir(mode=0o700, exist_ok=True)
+          for name, value in (("settings.json", settings), ("subscription_credentials.json", credentials)):
+              path = qwen_dir / name
+              path.write_text(json.dumps(value))
+              path.chmod(0o600)
+          PY
+          echo "Qwen credentials installed from the QWEN_AUTH_JSON secret (no preflight; failures fall through to OpenRouter)."
+
+      # The gate end to end (reviewer checkout's src/ship/muse-ci.ts, run with
+      # cwd = this repository's root): review, fix loop to 5/5 with pushes to
+      # the PR branch, verdict check run, then GitHub auto-merge. Exit 0 only
+      # when the PR merged or auto-merge is armed on a passing gate.
+      - name: Run Muse review + fix loop
+        env:
+          MUSE_OAUTH_TOKEN: ${{ secrets.MUSE_OAUTH_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          HEAD_REF: ${{ steps.pr.outputs.ref }}
+          PR_AUTHOR_LOGIN: ${{ steps.pr.outputs.author }}
+          # Muse Code Review App identity (identity cutover): when the org
+          # secrets exist, the driver posts the verdict check run, the verdict
+          # comment and the fix pushes as muse-code-review[bot]; when they
+          # are absent it keeps the workflow-token identity, so this file
+          # can land before the secrets do.
+          MUSE_BOT_APP_ID: ${{ secrets.MUSE_BOT_APP_ID }}
+          MUSE_BOT_PRIVATE_KEY: ${{ secrets.MUSE_BOT_PRIVATE_KEY }}
+          # Three-bot review hierarchy (swcstudiospace/.github
+          # docs/three-bot-review.md): Muse > Qwen > OpenRouter; any
+          # transport failure falls through, sticky per run. Inert until
+          # REVIEWER_REF points at a driver commit that reads these.
+          # QWEN_AUTH_JSON is consumed by its own install step above.
+          ULTRATHINK_REVIEW_HIERARCHY: "on"
+          ULTRATHINK_OPENROUTER_MODEL: ${{ vars.ULTRATHINK_OPENROUTER_MODEL || 'meta/muse-ember-1.1:free' }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          SUBSTRATE_URL: ${{ secrets.SUBSTRATE_URL }}
+          SUBSTRATE_TOKEN: ${{ secrets.SUBSTRATE_TOKEN }}
+          ULTRATHINK_CI_UPLIFT: "on"
+          MUSE_PANEL_SECRET: ${{ secrets.MUSE_PANEL_SECRET }}
+        run: bun ./.muse-reviewer/src/ship/muse-ci.ts
