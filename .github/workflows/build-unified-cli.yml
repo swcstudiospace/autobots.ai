@@ -74,7 +74,7 @@ jobs:
           path: dist/packages/kled-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.os == 'windows' && '.zip' || '.tar.gz' }}
 
   build-cli-macos:
-    runs-on: [self-hosted, macOS, ARM64, MIC_GITHUB_spectrumwebco]
+    runs-on: macos-latest
     strategy:
       matrix:
         arch: [amd64, arm64]
@@ -218,7 +218,7 @@ jobs:
           path: dist/packages/kled-desktop-windows-amd64.exe
 
   build-desktop-macos:
-    runs-on: [self-hosted, macOS, ARM64, MIC_GITHUB_spectrumwebco]
+    runs-on: macos-latest
     needs: [build-cli-macos]
     
     steps:
